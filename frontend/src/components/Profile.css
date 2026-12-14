@@ -132,6 +132,20 @@
   color: var(--color-text);
 }
 
+.account-data-section h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.profile-verified-email {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--color-success) !important;
+  font-weight: 700;
+}
+
 .account-data-section p,
 .account-delete-section p {
   margin: 0 0 16px;
@@ -199,6 +213,12 @@
   flex-wrap: wrap;
   gap: 10px;
   margin-top: 5px;
+}
+
+.analytics-preference-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
 .profile-alert {

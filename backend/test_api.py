@@ -1,7 +1,11 @@
 import os
+import json
+import re
 import tempfile
 import unittest
 from datetime import date, timedelta
+from unittest.mock import patch
+from urllib.parse import urlparse
 
 from backend import app as planify
 
@@ -34,12 +38,177 @@ class ApiSecurityTests(unittest.TestCase):
         self.assertEqual(self.client.get('/get-subjects/test@example.com', headers=headers).status_code, 200)
         self.assertEqual(self.client.get('/get-subjects/other@example.com', headers=headers).status_code, 403)
 
+    def test_email_verification_and_password_reset_are_signed_and_invalidate_old_sessions(self):
+        delivered = []
+        mail_environment = {
+            'PLANIFY_SMTP_HOST': 'smtp.test.example',
+            'PLANIFY_SMTP_FROM': 'Planify <no-reply@test.example>',
+        }
+        original_required = planify.app.config['PLANIFY_REQUIRE_VERIFIED_EMAIL']
+        try:
+            with patch.dict(os.environ, mail_environment, clear=False), patch.object(
+                planify, 'send_transactional_email',
+                side_effect=lambda recipient, subject, body: delivered.append((recipient, subject, body)),
+            ):
+                registration = self.client.post('/register', json={
+                    'name': 'Recovery User', 'email': 'recovery@example.com',
+                    'password': 'StrongPass1!', 'education_level': 'CSE',
+                })
+                self.assertEqual(registration.status_code, 201)
+                self.assertTrue(registration.get_json()['verificationEmailSent'])
+                self.assertEqual(delivered[0][0], 'recovery@example.com')
+
+                planify.app.config['PLANIFY_REQUIRE_VERIFIED_EMAIL'] = True
+                self.assertEqual(self.client.post('/login', json={
+                    'email': 'recovery@example.com', 'password': 'StrongPass1!',
+                }).status_code, 403)
+
+                verification_url = re.search(r'https?://\S+', delivered[0][2]).group(0)
+                verification_path = urlparse(verification_url)
+                verified = self.client.get(f'{verification_path.path}?{verification_path.query}')
+                self.assertEqual(verified.status_code, 200)
+                self.assertIn('Email verified', verified.get_data(as_text=True))
+
+                login = self.client.post('/login', json={
+                    'email': 'recovery@example.com', 'password': 'StrongPass1!',
+                })
+                self.assertEqual(login.status_code, 200)
+                self.assertTrue(login.get_json()['emailVerified'])
+                old_headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+
+                reset = self.client.post('/password-reset/request', json={'email': 'recovery@example.com'})
+                self.assertEqual(reset.status_code, 202)
+                self.assertIn('If an account uses', reset.get_json()['message'])
+                self.assertEqual(len(delivered), 2)
+                reset_url = re.search(r'https?://\S+', delivered[1][2]).group(0)
+                reset_token = re.search(r'token=([^\s]+)', reset_url).group(1)
+
+                unknown = self.client.post('/password-reset/request', json={'email': 'unknown@example.com'})
+                self.assertEqual(unknown.status_code, 202)
+                self.assertEqual(unknown.get_json()['message'], reset.get_json()['message'])
+
+                changed = self.client.post('/password-reset/confirm', json={
+                    'token': reset_token, 'password': 'RecoveredPass2!',
+                })
+                self.assertEqual(changed.status_code, 200)
+                self.assertEqual(self.client.get('/me', headers=old_headers).status_code, 401)
+                self.assertEqual(self.client.post('/password-reset/confirm', json={
+                    'token': reset_token, 'password': 'AnotherPass3!',
+                }).status_code, 400)
+                self.assertEqual(self.client.post('/login', json={
+                    'email': 'recovery@example.com', 'password': 'RecoveredPass2!',
+                }).status_code, 200)
+        finally:
+            planify.app.config['PLANIFY_REQUIRE_VERIFIED_EMAIL'] = original_required
+
     def test_sensitive_endpoint_requires_token(self):
         response = self.client.get('/get-subjects/test@example.com')
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.headers['X-Content-Type-Options'], 'nosniff')
         self.assertEqual(response.headers['X-Frame-Options'], 'DENY')
         self.assertTrue(response.headers.get('X-Request-ID'))
+
+    def test_feedback_requires_authentication_and_stores_only_the_authenticated_students_message(self):
+        self.assertEqual(self.client.post('/feedback', json={
+            'category': 'problem', 'message': 'The save button does not respond.', 'pagePath': '/',
+        }).status_code, 401)
+
+        self.client.post('/register', json={
+            'name': 'Feedback User', 'email': 'feedback@example.com',
+            'password': 'StrongPass1!', 'education_level': 'CSE',
+        })
+        login = self.client.post('/login', json={
+            'email': 'feedback@example.com', 'password': 'StrongPass1!',
+        })
+        headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+
+        self.assertEqual(self.client.post('/feedback', headers=headers, json={
+            'category': 'invalid', 'message': 'The save button does not respond.', 'pagePath': '/',
+        }).status_code, 400)
+        self.assertEqual(self.client.post('/feedback', headers=headers, json={
+            'category': 'problem', 'message': 'Too short', 'pagePath': '/',
+        }).status_code, 400)
+
+        response = self.client.post('/feedback', headers=headers, json={
+            'category': 'problem', 'message': 'The save button does not respond.', 'pagePath': '/dashboard',
+        })
+        self.assertEqual(response.status_code, 201)
+        self.assertNotIn('The save button', response.get_json()['message'])
+
+        exported = self.client.get('/account/export', headers=headers).get_json()
+        self.assertEqual(len(exported['feedback']), 1)
+        self.assertEqual(exported['feedback'][0]['category'], 'problem')
+        self.assertEqual(exported['feedback'][0]['message'], 'The save button does not respond.')
+        self.assertEqual(exported['feedback'][0]['page_path'], '/dashboard')
+        self.assertTrue(exported['feedback'][0]['created_at'])
+
+    def test_consent_gated_product_events_are_limited_to_milestones_and_metrics_are_aggregate(self):
+        self.assertEqual(self.client.post('/product-events', json={
+            'eventName': 'app_activated',
+        }).status_code, 401)
+
+        self.client.post('/register', json={
+            'name': 'Metrics User', 'email': 'metrics@example.com',
+            'password': 'StrongPass1!', 'education_level': 'CSE',
+        })
+        login = self.client.post('/login', json={
+            'email': 'metrics@example.com', 'password': 'StrongPass1!',
+        })
+        headers = {'Authorization': f"Bearer {login.get_json()['token']}"}
+
+        self.assertEqual(self.client.post('/product-events', headers=headers, json={
+            'eventName': 'app_activated',
+        }).status_code, 403)
+        self.assertEqual(self.client.post('/analytics-consent', headers=headers, json={
+            'granted': 'yes',
+        }).status_code, 400)
+        consent = self.client.post('/analytics-consent', headers=headers, json={
+            'granted': True,
+        })
+        self.assertEqual(consent.status_code, 200)
+        self.assertEqual(consent.get_json(), {'analyticsConsent': True})
+        self.assertEqual(self.client.post('/product-events', headers=headers, json={
+            'eventName': 'task_name_or_private_content',
+        }).status_code, 400)
+        for event_name in ('app_activated', 'first_plan_generated', 'first_plan_generated'):
+            self.assertEqual(self.client.post('/product-events', headers=headers, json={
+                'eventName': event_name,
+            }).status_code, 204)
+
+        exported = self.client.get('/account/export', headers=headers).get_json()
+        self.assertTrue(exported['analyticsConsent'])
+        self.assertEqual([event['event_name'] for event in exported['productEvents']], [
+            'app_activated', 'first_plan_generated',
+        ])
+
+        self.assertEqual(self.client.get('/internal/product-metrics').status_code, 404)
+        previous_token = os.environ.get('PLANIFY_METRICS_TOKEN')
+        try:
+            os.environ['PLANIFY_METRICS_TOKEN'] = 'test-metrics-secret'
+            self.assertEqual(self.client.get('/internal/product-metrics').status_code, 404)
+            metrics = self.client.get('/internal/product-metrics', headers={
+                'X-Planify-Metrics-Key': 'test-metrics-secret',
+            })
+            self.assertEqual(metrics.status_code, 200)
+            self.assertEqual(metrics.get_json(), {
+                'consentingStudents': 1,
+                'activation': 1,
+                'returned': 0,
+                'firstPlanGenerated': 1,
+                'firstTaskCompleted': 0,
+            })
+        finally:
+            if previous_token is None:
+                os.environ.pop('PLANIFY_METRICS_TOKEN', None)
+            else:
+                os.environ['PLANIFY_METRICS_TOKEN'] = previous_token
+
+        self.assertEqual(self.client.post('/analytics-consent', headers=headers, json={
+            'granted': False,
+        }).status_code, 200)
+        self.assertEqual(self.client.post('/product-events', headers=headers, json={
+            'eventName': 'app_returned',
+        }).status_code, 403)
 
     def test_health_check_reports_service_and_database_without_auth(self):
         response = self.client.get('/health')
@@ -50,6 +219,50 @@ class ApiSecurityTests(unittest.TestCase):
         })
         self.assertEqual(response.headers['Cache-Control'], 'no-store')
         self.assertTrue(response.headers.get('X-Request-ID'))
+
+    def test_liveness_check_is_public_and_does_not_need_database_access(self):
+        original_get_db = planify.get_db
+        try:
+            planify.get_db = lambda: self.fail('Liveness probe must not access the database')
+            response = self.client.get('/health/live')
+        finally:
+            planify.get_db = original_get_db
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {'status': 'ok', 'service': 'planify-api'})
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+
+    def test_operational_alert_payload_uses_route_template_not_private_url_data(self):
+        original_webhook = planify.app.config['PLANIFY_ALERT_WEBHOOK_URL']
+        original_cooldown = planify.app.config['PLANIFY_ALERT_COOLDOWN_SECONDS']
+        original_thread = planify.Thread
+        captured = {}
+
+        class ImmediateThread:
+            def __init__(self, target, args, daemon):
+                captured['target'] = target
+                captured['args'] = args
+                captured['daemon'] = daemon
+            def start(self):
+                captured['started'] = True
+
+        try:
+            planify.app.config['PLANIFY_ALERT_WEBHOOK_URL'] = 'https://alerts.example.test/webhook'
+            planify.app.config['PLANIFY_ALERT_COOLDOWN_SECONDS'] = 60
+            planify.Thread = ImmediateThread
+            with planify.app.test_request_context('/get-subjects/private@example.com'):
+                planify.assign_request_id()
+                self.assertTrue(planify.queue_operational_alert('server_error', 500))
+        finally:
+            planify.app.config['PLANIFY_ALERT_WEBHOOK_URL'] = original_webhook
+            planify.app.config['PLANIFY_ALERT_COOLDOWN_SECONDS'] = original_cooldown
+            planify.Thread = original_thread
+
+        payload = captured['args'][1]
+        self.assertTrue(captured['started'])
+        self.assertTrue(captured['daemon'])
+        self.assertIn(payload['route'], ('/get-subjects/<email>', 'unmatched-route'))
+        self.assertNotIn('private@example.com', json.dumps(payload))
 
     def test_search_discovery_files_are_public_and_reference_canonical_host(self):
         robots = self.client.get('/robots.txt', base_url='https://planify.example.com')
@@ -76,6 +289,9 @@ class ApiSecurityTests(unittest.TestCase):
             'name': 'Physics', 'difficulty': 'Medium', 'examDate': '2030-01-01',
             'topics': [{'name': 'Optics'}],
         }]})
+        self.assertEqual(self.client.post('/feedback', headers=headers, json={
+            'category': 'suggestion', 'message': 'Please make the daily plan easier to adjust.', 'pagePath': '/',
+        }).status_code, 201)
 
         exported = self.client.get('/account/export', headers=headers)
         self.assertEqual(exported.status_code, 200)
@@ -83,6 +299,7 @@ class ApiSecurityTests(unittest.TestCase):
         self.assertEqual(data['profile']['email'], 'privacy@example.com')
         self.assertNotIn('password', data['profile'])
         self.assertEqual(data['subjects'][0]['topics'][0]['topic_name'], 'Optics')
+        self.assertEqual(data['feedback'][0]['category'], 'suggestion')
         self.assertEqual(exported.headers['Cache-Control'], 'no-store')
 
         self.assertEqual(self.client.delete('/account', headers=headers, json={
@@ -95,6 +312,11 @@ class ApiSecurityTests(unittest.TestCase):
             'confirmation': 'DELETE', 'currentPassword': 'StrongPass1!',
         }).status_code, 200)
         self.assertEqual(self.client.get('/me', headers=headers).status_code, 401)
+        conn = planify.get_db()
+        try:
+            self.assertEqual(conn.execute('SELECT COUNT(*) AS count FROM feedback').fetchone()['count'], 0)
+        finally:
+            conn.close()
 
     def test_quiz_requires_valid_topics(self):
         self.client.post('/register', json={
@@ -424,6 +646,9 @@ class ApiSecurityTests(unittest.TestCase):
         })
         self.assertEqual(skip_res.status_code, 200)
         s_data = skip_res.get_json()
+        self.assertEqual(s_data['rescheduledTask']['taskId'], task_to_skip['id'])
+        self.assertIn('toDate', s_data['rescheduledTask'])
+        self.assertIn('targetPhase', s_data['rescheduledTask'])
         self.assertGreaterEqual(len(s_data['skippedTasks']), 1)
         rescheduled = [
             task for day in s_data['schedule']['week'] for phase in day['phases']

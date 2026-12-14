@@ -19,7 +19,7 @@ function FirstPlanGuide({ hasSubjects, hasSleepHours, onChooseStep, onDismiss })
   return (
     <section className="first-plan-guide card" aria-labelledby="first-plan-guide-title">
       <div className="first-plan-guide-heading">
-        <div><p>GET STARTED</p><h2 id="first-plan-guide-title">Build your first study plan</h2><span>Three quick steps. Your inputs stay editable at every stage.</span></div>
+        <div><p>GET STARTED</p><h2 id="first-plan-guide-title">Build your first study plan</h2><span>Two required steps. Syllabus analysis is optional, and every input stays editable.</span></div>
         <button type="button" onClick={onDismiss} className="first-plan-guide-dismiss" aria-label="Hide getting started guide"><X size={18} /></button>
       </div>
       <div className="first-plan-guide-steps">

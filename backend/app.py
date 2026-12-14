@@ -3,14 +3,22 @@ import json
 import re
 import warnings
 import logging
+import hmac
 import uuid
 import time
 import math
 import os
+import smtplib
+import ssl
 from xml.sax.saxutils import escape as xml_escape
+from html import escape as html_escape
+from email.message import EmailMessage
 from collections import defaultdict, deque
-from threading import Lock
+from threading import Lock, Thread
 from functools import wraps
+from urllib import request as url_request
+from urllib.error import URLError
+from urllib.parse import quote
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -65,6 +73,16 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
 app = Flask(__name__, static_folder='../frontend/build', static_url_path='/')
 app.logger.setLevel(logging.INFO)
 app.config['SECRET_KEY'] = os.environ.get('PLANIFY_SECRET_KEY', 'dev-only-change-me')
+app.config['PLANIFY_ALERT_WEBHOOK_URL'] = os.environ.get('PLANIFY_ALERT_WEBHOOK_URL', '').strip()
+try:
+    app.config['PLANIFY_ALERT_COOLDOWN_SECONDS'] = max(60, min(
+        int(os.environ.get('PLANIFY_ALERT_COOLDOWN_SECONDS', '600')), 86400,
+    ))
+except ValueError:
+    app.config['PLANIFY_ALERT_COOLDOWN_SECONDS'] = 600
+app.config['PLANIFY_REQUIRE_VERIFIED_EMAIL'] = os.environ.get(
+    'PLANIFY_REQUIRE_VERIFIED_EMAIL', ''
+).lower() == 'true'
 # Each upload is capped at 10 MB. A PYQ request can contain up to five files,
 # so its whole multipart body has a separate 50 MB ceiling.
 app.config['MAX_CONTENT_LENGTH'] = syllabus_intelligence.MAX_REQUEST_BYTES
@@ -76,6 +94,15 @@ bcrypt = Bcrypt(app)
 token_serializer = URLSafeTimedSerializer(app.config['SECRET_KEY'], salt='planify-auth')
 rate_limit_buckets = defaultdict(deque)
 rate_limit_lock = Lock()
+operational_alert_lock = Lock()
+last_operational_alert_at = {}
+PRODUCT_EVENT_NAMES = frozenset((
+    'app_activated', 'app_returned', 'first_plan_generated', 'first_task_completed',
+))
+
+PASSWORD_PATTERN = r'^(?=.*\d)(?=.*[A-Z])(?=.*[a-z])(?=.*[@#$%^&+=!_]).{8,128}$'
+EMAIL_VERIFICATION_MAX_AGE_SECONDS = 60 * 60 * 24
+PASSWORD_RESET_MAX_AGE_SECONDS = 60 * 30
 
 @app.before_request
 def assign_request_id():
@@ -89,6 +116,64 @@ def add_request_id(response):
 @app.after_request
 def log_request(response):
     app.logger.info('%s %s -> %s [%s]', request.method, request.path, response.status_code, g.request_id)
+    return response
+
+
+def monitored_route_label():
+    """Use a route template, never a raw URL that could contain personal data."""
+    rule = getattr(request, 'url_rule', None)
+    return rule.rule if rule is not None else 'unmatched-route'
+
+
+def send_operational_alert(webhook_url, payload):
+    """Best-effort webhook delivery that never delays a student's response."""
+    try:
+        webhook_request = url_request.Request(
+            webhook_url,
+            data=json.dumps(payload).encode('utf-8'),
+            headers={'Content-Type': 'application/json', 'User-Agent': 'Planify-Monitor/1.0'},
+            method='POST',
+        )
+        with url_request.urlopen(webhook_request, timeout=3) as webhook_response:
+            webhook_response.read(1)
+    except (URLError, OSError, ValueError) as error:
+        app.logger.warning('Operational alert delivery failed: %s', error)
+
+
+def queue_operational_alert(kind, status_code):
+    """Queue a rate-limited alert containing only operational, non-user data."""
+    webhook_url = app.config.get('PLANIFY_ALERT_WEBHOOK_URL', '')
+    if not isinstance(webhook_url, str) or not webhook_url.startswith('https://'):
+        return False
+
+    route = monitored_route_label()
+    key = f'{kind}:{status_code}:{route}'
+    now = time.monotonic()
+    with operational_alert_lock:
+        previous = last_operational_alert_at.get(key)
+        if previous is not None and now - previous < app.config['PLANIFY_ALERT_COOLDOWN_SECONDS']:
+            return False
+        last_operational_alert_at[key] = now
+
+    payload = {
+        'event': 'planify.operational_alert',
+        'kind': kind,
+        'statusCode': status_code,
+        'route': route,
+        'method': request.method,
+        'requestId': getattr(g, 'request_id', None),
+        'occurredAt': int(time.time()),
+    }
+    Thread(target=send_operational_alert, args=(webhook_url, payload), daemon=True).start()
+    return True
+
+
+@app.after_request
+def monitor_failed_requests(response):
+    # Alert only about server-side faults. Client input errors are normal
+    # product behaviour and must never trigger operational alerts.
+    if response.status_code >= 500:
+        queue_operational_alert('server_error', response.status_code)
     return response
 
 @app.after_request
@@ -119,6 +204,119 @@ def issue_token(student):
         'student_id': student['student_id'], 'email': student['email'],
         'auth_version': int(student['auth_version'] or 0),
     })
+
+
+def email_action_serializer(action):
+    """Use a distinct signing salt for each email action type."""
+    return URLSafeTimedSerializer(app.config['SECRET_KEY'], salt=f'planify-{action}')
+
+
+def issue_email_action_token(student, action):
+    payload = {
+        'student_id': student['student_id'],
+        'email': student['email'].lower(),
+    }
+    if action == 'password-reset':
+        payload['auth_version'] = int(student['auth_version'] or 0)
+    return email_action_serializer(action).dumps(payload)
+
+
+def load_email_action_token(token, action, max_age):
+    if not isinstance(token, str) or not token.strip():
+        return None
+    try:
+        claims = email_action_serializer(action).loads(token, max_age=max_age)
+    except (BadSignature, SignatureExpired):
+        return None
+    student_id = claims.get('student_id')
+    email = claims.get('email', '').lower()
+    if not isinstance(student_id, int) or not email:
+        return None
+    claims_data = {'student_id': student_id, 'email': email}
+    if action == 'password-reset':
+        try:
+            claims_data['auth_version'] = int(claims.get('auth_version'))
+        except (TypeError, ValueError):
+            return None
+    return claims_data
+
+
+def mail_delivery_config():
+    """Return optional SMTP configuration without exposing secret values."""
+    host = os.environ.get('PLANIFY_SMTP_HOST', '').strip()
+    sender = os.environ.get('PLANIFY_SMTP_FROM', '').strip()
+    if not host or not sender:
+        return None
+    try:
+        port = int(os.environ.get('PLANIFY_SMTP_PORT', '587'))
+    except ValueError:
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    return {
+        'host': host,
+        'port': port,
+        'username': os.environ.get('PLANIFY_SMTP_USERNAME', ''),
+        'password': os.environ.get('PLANIFY_SMTP_PASSWORD', ''),
+        'sender': sender,
+        'use_tls': os.environ.get('PLANIFY_SMTP_USE_TLS', 'true').lower() != 'false',
+    }
+
+
+def send_transactional_email(recipient, subject, body):
+    """Send a plain-text security email, raising only a generic delivery error."""
+    config = mail_delivery_config()
+    if not config:
+        raise RuntimeError('Email delivery is not configured')
+    message = EmailMessage()
+    message['From'] = config['sender']
+    message['To'] = recipient
+    message['Subject'] = subject
+    message.set_content(body)
+    with smtplib.SMTP(config['host'], config['port'], timeout=10) as smtp:
+        if config['use_tls']:
+            smtp.starttls(context=ssl.create_default_context())
+        if config['username']:
+            smtp.login(config['username'], config['password'])
+        smtp.send_message(message)
+
+
+def verification_link(student):
+    token = issue_email_action_token(student, 'email-verification')
+    return f'{public_base_url()}/email-verification/confirm?token={quote(token, safe="")}'
+
+
+def password_reset_link(student):
+    token = issue_email_action_token(student, 'password-reset')
+    return f'{public_base_url()}/reset-password?token={quote(token, safe="")}'
+
+
+def send_verification_email(student):
+    send_transactional_email(
+        student['email'],
+        'Verify your Planify email',
+        f'''Hello {student['name']},
+
+Verify this email address for your Planify account by opening the link below:
+{verification_link(student)}
+
+This link expires in 24 hours. If you did not create a Planify account, you can ignore this email.
+''',
+    )
+
+
+def send_password_reset_email(student):
+    send_transactional_email(
+        student['email'],
+        'Reset your Planify password',
+        f'''Hello {student['name']},
+
+Reset your Planify password by opening the link below:
+{password_reset_link(student)}
+
+This link expires in 30 minutes. If you did not request a password reset, you can ignore this email.
+''',
+    )
 
 def bounded_number(value, name, minimum=0, maximum=None):
     try:
@@ -406,6 +604,14 @@ def health_check():
     return response
 
 
+@app.route('/health/live', methods=['GET'])
+def liveness_check():
+    """Fast process probe that deliberately does not depend on the database."""
+    response = jsonify({'status': 'ok', 'service': 'planify-api'})
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 def public_base_url():
     """Use the configured canonical site URL; fall back to the current host locally."""
     configured_url = os.environ.get('PLANIFY_PUBLIC_URL', '').strip().rstrip('/')
@@ -512,7 +718,10 @@ def create_tables():
         email TEXT UNIQUE NOT NULL,
         password TEXT NOT NULL,
         education_level TEXT DEFAULT '',
-        auth_version INTEGER NOT NULL DEFAULT 0
+        auth_version INTEGER NOT NULL DEFAULT 0,
+        analytics_consent INTEGER NOT NULL DEFAULT 0,
+        email_verified INTEGER NOT NULL DEFAULT 0,
+        email_verified_at TIMESTAMP
     )
     """)
 
@@ -527,6 +736,22 @@ def create_tables():
         conn.commit()
     except DATABASE_OPERATIONAL_ERRORS:
         pass
+
+    try:
+        conn.execute("ALTER TABLE students ADD COLUMN analytics_consent INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
+    except DATABASE_OPERATIONAL_ERRORS:
+        pass
+
+    for col_def in (
+        "email_verified INTEGER NOT NULL DEFAULT 0",
+        "email_verified_at TIMESTAMP",
+    ):
+        try:
+            conn.execute(f"ALTER TABLE students ADD COLUMN {col_def}")
+            conn.commit()
+        except DATABASE_OPERATIONAL_ERRORS:
+            pass
 
     conn.execute("""
     CREATE TABLE IF NOT EXISTS subjects (
@@ -683,6 +908,35 @@ def create_tables():
     )
     """)
 
+    # Feedback deliberately stores only the student's selected type, message,
+    # and the in-app path where it was submitted. It never includes a study
+    # plan, uploaded document, browser user-agent, IP address, or AI prompt.
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS feedback (
+        feedback_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        student_id INTEGER NOT NULL,
+        category TEXT NOT NULL,
+        message TEXT NOT NULL,
+        page_path TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(student_id) REFERENCES students(student_id)
+    )
+    """)
+
+    # A consenting student can create at most one of each beta-funnel
+    # milestone. No academic content, feedback, device, or browser metadata is
+    # associated with these records.
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS product_events (
+        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        student_id INTEGER NOT NULL,
+        event_name TEXT NOT NULL,
+        occurred_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(student_id) REFERENCES students(student_id),
+        UNIQUE(student_id, event_name)
+    )
+    """)
+
     # Syllabus Intelligence persists only reviewed structured data and paper
     # metadata. Uploaded files are analysed in memory and are never public.
     conn.execute("""
@@ -756,6 +1010,8 @@ def create_tables():
     CREATE INDEX IF NOT EXISTS idx_history_student_created ON history(student_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_daily_stats_student_date ON daily_stats(student_id, stat_date DESC);
     CREATE INDEX IF NOT EXISTS idx_review_queue_student_date ON review_queue(student_id, next_review_date);
+    CREATE INDEX IF NOT EXISTS idx_feedback_student_created ON feedback(student_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_product_events_name_student ON product_events(event_name, student_id);
     CREATE INDEX IF NOT EXISTS idx_syllabus_documents_student_status ON syllabus_documents(student_id, status, syllabus_id DESC);
     CREATE INDEX IF NOT EXISTS idx_syllabus_topics_student_subject ON syllabus_topic_map(student_id, subject_name);
     CREATE INDEX IF NOT EXISTS idx_pyq_documents_student_syllabus ON pyq_documents(student_id, syllabus_id);
@@ -771,11 +1027,16 @@ def create_tables():
 @auth_required
 def current_user():
     conn = get_db()
-    user = conn.execute('SELECT name, email, education_level FROM students WHERE student_id=?', (g.student_id,)).fetchone()
+    user = conn.execute(
+        'SELECT name, email, education_level, email_verified FROM students WHERE student_id=?',
+        (g.student_id,),
+    ).fetchone()
     conn.close()
     if not user:
         return jsonify({'error': 'User not found'}), 404
-    return jsonify(dict(user)), 200
+    user_data = dict(user)
+    user_data['emailVerified'] = bool(user_data.pop('email_verified', 0))
+    return jsonify(user_data), 200
 
 
 def export_rows(conn, query, params=()):
@@ -790,7 +1051,8 @@ def export_account_data():
     conn = get_db()
     try:
         profile = conn.execute(
-            'SELECT name, email, education_level FROM students WHERE student_id=?', (g.student_id,)
+            'SELECT name, email, education_level, email_verified, email_verified_at FROM students WHERE student_id=?',
+            (g.student_id,),
         ).fetchone()
         if not profile:
             return jsonify({'error': 'User not found'}), 404
@@ -805,9 +1067,12 @@ def export_account_data():
             ''', (subject.pop('subject_id'),))
 
         export_data = {
-            'exportVersion': 1,
+            'exportVersion': 2,
             'exportedAt': int(time.time()),
             'profile': dict(profile),
+            'analyticsConsent': bool(conn.execute(
+                'SELECT analytics_consent FROM students WHERE student_id=?', (g.student_id,)
+            ).fetchone()['analytics_consent']),
             'subjects': subject_rows,
             'studyPlans': export_rows(conn, '''
                 SELECT plan_id, generated_date, total_days, sleep_hours, start_date, total_tasks, total_mins
@@ -835,6 +1100,14 @@ def export_account_data():
             ''', (g.student_id,)),
             'userStats': export_rows(conn, '''
                 SELECT xp, level, badges FROM user_stats WHERE student_id=?
+            ''', (g.student_id,)),
+            'feedback': export_rows(conn, '''
+                SELECT category, message, page_path, created_at
+                FROM feedback WHERE student_id=? ORDER BY feedback_id
+            ''', (g.student_id,)),
+            'productEvents': export_rows(conn, '''
+                SELECT event_name, occurred_at
+                FROM product_events WHERE student_id=? ORDER BY event_id
             ''', (g.student_id,)),
             'syllabusDocuments': export_rows(conn, '''
                 SELECT original_filename, content_hash, source_type, status, extracted_json, created_at, confirmed_at
@@ -886,7 +1159,7 @@ def delete_account():
         # Delete children explicitly: older local databases do not declare ON DELETE CASCADE.
         for table in (
             'topic_priority_signals', 'pyq_documents', 'syllabus_topic_map', 'syllabus_documents',
-            'tasks', 'history', 'progress', 'task_progress', 'daily_stats', 'review_queue', 'user_stats',
+            'tasks', 'history', 'progress', 'task_progress', 'daily_stats', 'review_queue', 'user_stats', 'feedback', 'product_events',
         ):
             conn.execute(f'DELETE FROM {table} WHERE student_id=?', (g.student_id,))
         conn.execute('DELETE FROM topics WHERE subject_id IN (SELECT subject_id FROM subjects WHERE student_id=?)', (g.student_id,))
@@ -902,6 +1175,139 @@ def delete_account():
         conn.close()
 
     return jsonify({'message': 'Account deleted permanently.'}), 200
+
+
+@app.post('/feedback')
+@auth_required
+@rate_limit(10, 60 * 60)
+def submit_feedback():
+    """Store actionable product feedback without collecting study content."""
+    data = request.get_json(silent=True) or {}
+    category = data.get('category')
+    raw_message = data.get('message')
+    raw_path = data.get('pagePath', '')
+
+    if category not in ('problem', 'suggestion', 'other'):
+        return jsonify({'error': 'Choose a valid feedback type.'}), 400
+    if not isinstance(raw_message, str):
+        return jsonify({'error': 'Feedback must be text.'}), 400
+    message = ' '.join(raw_message.split())
+    if not 10 <= len(message) <= 2000:
+        return jsonify({'error': 'Feedback must contain 10 to 2,000 characters.'}), 400
+    if not isinstance(raw_path, str) or len(raw_path) > 300 or (raw_path and not raw_path.startswith('/')):
+        return jsonify({'error': 'Invalid feedback page context.'}), 400
+    page_path = raw_path.strip()
+
+    conn = get_db()
+    try:
+        conn.execute('''
+            INSERT INTO feedback (student_id, category, message, page_path)
+            VALUES (?, ?, ?, ?)
+        ''', (g.student_id, category, message, page_path))
+        conn.commit()
+    except DATABASE_ERRORS:
+        conn.rollback()
+        app.logger.exception('Feedback submission failed [%s]', g.request_id)
+        return jsonify({'error': 'Feedback could not be saved. Please try again.'}), 500
+    finally:
+        conn.close()
+
+    return jsonify({'message': 'Feedback received. Thank you for helping improve Planify.'}), 201
+
+
+@app.post('/product-events')
+@auth_required
+@rate_limit(20, 60 * 60)
+def record_product_event():
+    """Record one consent-gated beta milestone, never academic or device data."""
+    data = request.get_json(silent=True) or {}
+    event_name = data.get('eventName')
+    if event_name not in PRODUCT_EVENT_NAMES:
+        return jsonify({'error': 'Invalid product event.'}), 400
+
+    conn = get_db()
+    try:
+        consent = conn.execute(
+            'SELECT analytics_consent FROM students WHERE student_id=?', (g.student_id,)
+        ).fetchone()
+        if not consent or not bool(consent['analytics_consent']):
+            return jsonify({'error': 'Usage analytics are not enabled for this account.'}), 403
+        # The unique constraint intentionally preserves only the first time a
+        # student reaches each milestone, which is enough for beta activation
+        # and retention measurements.
+        conn.execute(
+            'INSERT OR IGNORE INTO product_events (student_id, event_name) VALUES (?, ?)',
+            (g.student_id, event_name),
+        )
+        conn.commit()
+    except DATABASE_ERRORS:
+        conn.rollback()
+        app.logger.exception('Product event recording failed [%s]', g.request_id)
+        return jsonify({'error': 'Usage event could not be recorded.'}), 500
+    finally:
+        conn.close()
+    return ('', 204)
+
+
+@app.post('/analytics-consent')
+@auth_required
+@rate_limit(10, 60 * 60)
+def update_analytics_consent():
+    """Persist a student's analytics preference so tracking is server-enforced."""
+    data = request.get_json(silent=True) or {}
+    granted = data.get('granted')
+    if not isinstance(granted, bool):
+        return jsonify({'error': 'Analytics preference must be true or false.'}), 400
+
+    conn = get_db()
+    try:
+        conn.execute(
+            'UPDATE students SET analytics_consent=? WHERE student_id=?',
+            (1 if granted else 0, g.student_id),
+        )
+        conn.commit()
+    except DATABASE_ERRORS:
+        conn.rollback()
+        app.logger.exception('Analytics preference update failed [%s]', g.request_id)
+        return jsonify({'error': 'Analytics preference could not be saved.'}), 500
+    finally:
+        conn.close()
+    return jsonify({'analyticsConsent': granted}), 200
+
+
+@app.get('/internal/product-metrics')
+def product_metrics():
+    """Return aggregate beta-funnel metrics to an operator with the configured secret."""
+    configured_token = os.environ.get('PLANIFY_METRICS_TOKEN', '')
+    supplied_token = request.headers.get('X-Planify-Metrics-Key', '')
+    if not configured_token or not hmac.compare_digest(supplied_token, configured_token):
+        # Do not advertise the endpoint when a host has not configured it.
+        return jsonify({'error': 'Not found'}), 404
+
+    conn = get_db()
+    try:
+        rows = conn.execute('''
+            SELECT event_name, COUNT(DISTINCT student_id) AS student_count
+            FROM product_events GROUP BY event_name
+        ''').fetchall()
+        consenting_students = conn.execute(
+            'SELECT COUNT(*) AS student_count FROM students WHERE analytics_consent=1'
+        ).fetchone()['student_count']
+    except DATABASE_ERRORS:
+        app.logger.exception('Product metrics query failed [%s]', g.request_id)
+        return jsonify({'error': 'Product metrics are unavailable.'}), 503
+    finally:
+        conn.close()
+
+    counts = {event_name: 0 for event_name in PRODUCT_EVENT_NAMES}
+    counts.update({row['event_name']: int(row['student_count']) for row in rows})
+    return jsonify({
+        'consentingStudents': int(consenting_students),
+        'activation': counts['app_activated'],
+        'returned': counts['app_returned'],
+        'firstPlanGenerated': counts['first_plan_generated'],
+        'firstTaskCompleted': counts['first_task_completed'],
+    }), 200
 
 
 @app.route("/register", methods=["POST"])
@@ -922,8 +1328,7 @@ def register():
     if not re.match(r'^[a-zA-Z0-9\.-]*[a-zA-Z][a-zA-Z0-9\.-]*@[\w\.-]+\.\w+$', email):
         return jsonify({"error": "Email address must contain at least one letter before @ (e.g., name123@gmail.com)"}), 400
 
-    password_pattern = r'^(?=.*\d)(?=.*[A-Z])(?=.*[a-z])(?=.*[@#$%^&+=!_]).{8,128}$'
-    if not re.match(password_pattern, raw_password):
+    if not re.match(PASSWORD_PATTERN, raw_password):
         return jsonify({"error": "Password must be 8-128 characters long, include a number, uppercase, lowercase, and special character."}), 400
 
     password = bcrypt.generate_password_hash(raw_password).decode("utf-8")
@@ -931,9 +1336,23 @@ def register():
     try:
         conn = get_db()
         conn.execute("INSERT INTO students (name, email, password, education_level) VALUES (?, ?, ?, ?)", (name, email, password, education_level))
+        student = conn.execute(
+            'SELECT student_id, name, email, auth_version FROM students WHERE lower(email)=?', (email,)
+        ).fetchone()
         conn.commit()
         conn.close()
-        return jsonify({"message": "Success"}), 201
+        verification_email_sent = False
+        if mail_delivery_config():
+            try:
+                send_verification_email(student)
+                verification_email_sent = True
+            except (OSError, smtplib.SMTPException, RuntimeError):
+                app.logger.exception('Registration verification email delivery failed')
+        return jsonify({
+            "message": "Success",
+            "verificationEmailSent": verification_email_sent,
+            "emailVerificationRequired": app.config['PLANIFY_REQUIRE_VERIFIED_EMAIL'],
+        }), 201
     except DATABASE_INTEGRITY_ERRORS:
         if 'conn' in locals():
             conn.rollback()
@@ -956,13 +1375,187 @@ def login():
     user = conn.execute("SELECT * FROM students WHERE lower(email)=?", (email,)).fetchone()
     conn.close()
     if user and bcrypt.check_password_hash(user["password"], password):
+        if app.config['PLANIFY_REQUIRE_VERIFIED_EMAIL'] and not bool(user['email_verified']):
+            return jsonify({'error': 'Verify your email before signing in. You can request a new verification email from the sign-in page.'}), 403
         return jsonify({
             "name": user["name"],
             "email": user["email"],
             "education_level": user["education_level"],
+            "emailVerified": bool(user['email_verified']),
             "token": issue_token(user)
         }), 200
     return jsonify({"error": "Invalid email or password"}), 401
+
+
+@app.post('/account/email-verification')
+@auth_required
+@rate_limit(3, 15 * 60)
+def resend_email_verification():
+    """Send a fresh verification link to the authenticated account only."""
+    if not mail_delivery_config():
+        return jsonify({'error': 'Email verification is not available yet.'}), 503
+    conn = get_db()
+    try:
+        student = conn.execute('''
+            SELECT student_id, name, email, auth_version, email_verified
+            FROM students WHERE student_id=?
+        ''', (g.student_id,)).fetchone()
+    finally:
+        conn.close()
+    if not student:
+        return jsonify({'error': 'User not found'}), 404
+    if bool(student['email_verified']):
+        return jsonify({'message': 'This email address is already verified.', 'emailVerified': True}), 200
+    try:
+        send_verification_email(student)
+    except (OSError, smtplib.SMTPException, RuntimeError):
+        app.logger.exception('Verification email delivery failed [%s]', g.request_id)
+        return jsonify({'error': 'Verification email could not be sent. Please try again later.'}), 503
+    return jsonify({'message': 'Verification email sent.', 'emailVerified': False}), 202
+
+
+@app.post('/email-verification/request')
+@rate_limit(5, 60 * 60)
+def request_email_verification():
+    """Resend verification without disclosing whether an email has an account."""
+    data = request.get_json(silent=True) or {}
+    email = data.get('email', '')
+    if not isinstance(email, str) or not email.strip():
+        return jsonify({'error': 'Enter your email address.'}), 400
+    email = email.strip().lower()
+    if not re.match(r'^[a-zA-Z0-9\.-]*[a-zA-Z][a-zA-Z0-9\.-]*@[\w\.-]+\.\w+$', email):
+        return jsonify({'error': 'Enter a valid email address.'}), 400
+    if not mail_delivery_config():
+        return jsonify({'error': 'Email verification is not available yet.'}), 503
+
+    conn = get_db()
+    try:
+        student = conn.execute('''
+            SELECT student_id, name, email, auth_version, email_verified
+            FROM students WHERE lower(email)=?
+        ''', (email,)).fetchone()
+    finally:
+        conn.close()
+    if student and not bool(student['email_verified']):
+        try:
+            send_verification_email(student)
+        except (OSError, smtplib.SMTPException, RuntimeError):
+            app.logger.exception('Public verification email delivery failed [%s]', g.request_id)
+    return jsonify({
+        'message': 'If an unverified Planify account uses that email address, a verification link has been sent.'
+    }), 202
+
+
+@app.get('/email-verification/confirm')
+def confirm_email_verification():
+    claims = load_email_action_token(
+        request.args.get('token', ''), 'email-verification', EMAIL_VERIFICATION_MAX_AGE_SECONDS,
+    )
+    if not claims:
+        return app.response_class(
+            '<main><h1>Verification link is invalid or expired.</h1><p>Sign in to Planify and request a new link.</p></main>',
+            status=400, mimetype='text/html',
+        )
+
+    conn = get_db()
+    try:
+        student = conn.execute(
+            'SELECT email FROM students WHERE student_id=?', (claims['student_id'],)
+        ).fetchone()
+        if not student or student['email'].lower() != claims['email']:
+            return app.response_class(
+                '<main><h1>Verification link is invalid or expired.</h1><p>Sign in to Planify and request a new link.</p></main>',
+                status=400, mimetype='text/html',
+            )
+        conn.execute(
+            'UPDATE students SET email_verified=1, email_verified_at=CURRENT_TIMESTAMP WHERE student_id=?',
+            (claims['student_id'],),
+        )
+        conn.commit()
+    except DATABASE_ERRORS:
+        conn.rollback()
+        app.logger.exception('Email verification failed [%s]', g.request_id)
+        return app.response_class(
+            '<main><h1>We could not verify your email right now.</h1><p>Please try the link again shortly.</p></main>',
+            status=503, mimetype='text/html',
+        )
+    finally:
+        conn.close()
+
+    return app.response_class(
+        f'<main><h1>Email verified</h1><p>Your Planify email has been verified.</p><p><a href="{html_escape(public_base_url(), quote=True)}">Open Planify</a></p></main>',
+        mimetype='text/html',
+    )
+
+
+@app.post('/password-reset/request')
+@rate_limit(5, 60 * 60)
+def request_password_reset():
+    """Send a reset link without revealing whether an account uses that email."""
+    data = request.get_json(silent=True) or {}
+    email = data.get('email', '')
+    if not isinstance(email, str) or not email.strip():
+        return jsonify({'error': 'Enter your email address.'}), 400
+    email = email.strip().lower()
+    if not re.match(r'^[a-zA-Z0-9\.-]*[a-zA-Z][a-zA-Z0-9\.-]*@[\w\.-]+\.\w+$', email):
+        return jsonify({'error': 'Enter a valid email address.'}), 400
+    if not mail_delivery_config():
+        return jsonify({'error': 'Password recovery email is not available yet.'}), 503
+
+    conn = get_db()
+    try:
+        student = conn.execute('''
+            SELECT student_id, name, email, auth_version FROM students WHERE lower(email)=?
+        ''', (email,)).fetchone()
+    finally:
+        conn.close()
+    if student:
+        try:
+            send_password_reset_email(student)
+        except (OSError, smtplib.SMTPException, RuntimeError):
+            # Preserve the same public response for existing and unknown users.
+            app.logger.exception('Password reset email delivery failed [%s]', g.request_id)
+    return jsonify({
+        'message': 'If an account uses that email address, a password reset link has been sent.'
+    }), 202
+
+
+@app.post('/password-reset/confirm')
+@rate_limit(10, 60 * 60)
+def confirm_password_reset():
+    data = request.get_json(silent=True) or {}
+    claims = load_email_action_token(
+        data.get('token', ''), 'password-reset', PASSWORD_RESET_MAX_AGE_SECONDS,
+    )
+    raw_password = data.get('password', '')
+    if not claims:
+        return jsonify({'error': 'This password reset link is invalid or expired.'}), 400
+    if not isinstance(raw_password, str) or not re.match(PASSWORD_PATTERN, raw_password):
+        return jsonify({'error': 'Password must be 8-128 characters long, include a number, uppercase, lowercase, and special character.'}), 400
+
+    conn = get_db()
+    try:
+        student = conn.execute('''
+            SELECT email, auth_version FROM students WHERE student_id=?
+        ''', (claims['student_id'],)).fetchone()
+        if (
+            not student or student['email'].lower() != claims['email']
+            or int(student['auth_version'] or 0) != claims['auth_version']
+        ):
+            return jsonify({'error': 'This password reset link is invalid or expired.'}), 400
+        password = bcrypt.generate_password_hash(raw_password).decode('utf-8')
+        conn.execute(
+            'UPDATE students SET password=?, auth_version=auth_version+1 WHERE student_id=?',
+            (password, claims['student_id']),
+        )
+        conn.commit()
+    except DATABASE_ERRORS:
+        conn.rollback()
+        app.logger.exception('Password reset failed [%s]', g.request_id)
+        return jsonify({'error': 'Password could not be reset. Please try again later.'}), 500
+    finally:
+        conn.close()
+    return jsonify({'message': 'Password reset successfully. Please sign in.'}), 200
 
 @app.route("/update-profile", methods=["POST"])
 @auth_required
@@ -982,8 +1575,7 @@ def update_profile():
     conn = get_db()
     try:
         if raw_password:
-            password_pattern = r'^(?=.*\d)(?=.*[A-Z])(?=.*[a-z])(?=.*[@#$%^&+=!_]).{8,128}$'
-            if not re.match(password_pattern, raw_password):
+            if not re.match(PASSWORD_PATTERN, raw_password):
                 return jsonify({"error": "Password must be 8-128 chars long, include a number, uppercase, lowercase, and special character."}), 400
             if not isinstance(current_password, str) or not current_password:
                 return jsonify({"error": "Enter your current password to set a new password."}), 400
@@ -1845,9 +2437,15 @@ def skip_task():
         conn.close()
         
         return jsonify({
-            "message": "Task rescheduled successfully",
+            "message": "Task moved later successfully",
             "schedule": schedule_res,
-            "skippedTasks": skipped_list
+            "skippedTasks": skipped_list,
+            "rescheduledTask": {
+                "taskId": task_id,
+                "fromDate": task['task_date'],
+                "toDate": destination[0],
+                "targetPhase": destination[1],
+            },
         }), 200
     except Exception as e:
         app.logger.exception("Skip task error")

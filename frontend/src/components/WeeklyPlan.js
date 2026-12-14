@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 //useMemo Ye React Hook hai. : expensive calculation ko optimize karna
 import { Calendar, CheckCircle, Circle, ArrowRight, Lock, Play } from "lucide-react";
 import "./WeeklyPlan.css";
@@ -262,6 +262,11 @@ function WeeklyPlan({
 
   const [toast, setToast] = useState(null);
   const [shakingTaskId, setShakingTaskId] = useState(null);
+  const moveToastTimerRef = useRef(null);
+
+  useEffect(() => () => {
+    if (moveToastTimerRef.current) clearTimeout(moveToastTimerRef.current);
+  }, []);
 
   const isDayLocked = (dayIdx) => {
     if (dayIdx <= 0) return false;
@@ -292,6 +297,20 @@ function WeeklyPlan({
     setTimeout(() => {
       setToast(null);
     }, 3000);
+  };
+
+  const moveTaskLater = async (task, phaseIndex, dayIndex) => {
+    const result = await handleSkip?.(task, phaseIndex, dayIndex);
+    const movedTask = result?.rescheduledTask;
+    if (!movedTask?.toDate) return;
+
+    const targetPhase = Number.isInteger(movedTask.targetPhase) ? movedTask.targetPhase + 1 : null;
+    setToast(`Moved to ${formatDateLabel(movedTask.toDate)}${targetPhase ? `, Phase ${targetPhase}` : ""}. You can still complete it there.`);
+    if (moveToastTimerRef.current) clearTimeout(moveToastTimerRef.current);
+    moveToastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      moveToastTimerRef.current = null;
+    }, 4500);
   };
 
   React.useEffect(() => {
@@ -386,7 +405,7 @@ function WeeklyPlan({
           Adaptive Study Planner
         </h2>
         <p className="weekly-subtitle">
-          Intelligent phase-wise unique allocation automatically filtered by exam deadlines.
+          Your study blocks are balanced around exam deadlines. If a task does not fit today, move it later—never lose it.
         </p>
       </div>
 
@@ -487,11 +506,11 @@ function WeeklyPlan({
 
                             {!isComplete && !task.isSkipped && !task.isCritical && !isLocked && (
                               <button
-                                onClick={() => handleSkip(task, i, activeDayIndex)}
+                                onClick={() => moveTaskLater(task, i, activeDayIndex)}
                                 className="skip-btn"
-                                title="Reschedule to next phase"
+                                title="Move this task to the next available study block"
                               >
-                                Skip <ArrowRight size={12}/>
+                                Move later <ArrowRight size={12}/>
                               </button>
                             )}
                           </div>
@@ -506,7 +525,7 @@ function WeeklyPlan({
         </div>
       </div>
       {toast && (
-        <div className="toast-notification">
+        <div className="toast-notification" role="status" aria-live="polite">
           <Lock size={16} />
           <span>{toast}</span>
         </div>

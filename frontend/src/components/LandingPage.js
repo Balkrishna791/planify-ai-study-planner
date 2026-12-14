@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { ArrowRight, BookOpen, BrainCircuit, CheckCircle2, Clock3, FileQuestion, ShieldCheck, Sparkles } from "lucide-react";
-import { hasAnalyticsConsent, isAnalyticsConfigured, setAnalyticsConsent, trackEvent } from "../services/analytics";
+import { hasAnalyticsConsent, setAnalyticsConsent, trackEvent } from "../services/analytics";
 import "./LandingPage.css";
 
 function LandingPage({ onGetStarted, onSignIn, onOpenLegal }) {
@@ -79,7 +79,7 @@ function LandingPage({ onGetStarted, onSignIn, onOpenLegal }) {
       <footer className="landing-footer">
         <span><BookOpen size={17} /> Planify</span><span>AI study planning for focused learners.</span>
         <span className="landing-legal-links"><button type="button" onClick={() => onOpenLegal("privacy")}>Privacy</button><button type="button" onClick={() => onOpenLegal("terms")}>Terms</button></span>
-        {isAnalyticsConfigured() && !analyticsChoiceMade && <span className="analytics-consent">Help us improve Planify with anonymous usage analytics? <button onClick={() => { setAnalyticsConsent(true); setAnalyticsChoiceMade(true); }}>Allow</button><button onClick={() => { setAnalyticsConsent(false); setAnalyticsChoiceMade(true); }}>No thanks</button></span>}
+        {!analyticsChoiceMade && <span className="analytics-consent">Help us improve Planify with limited, privacy-respecting usage analytics? <button onClick={() => { setAnalyticsConsent(true); setAnalyticsChoiceMade(true); }}>Allow</button><button onClick={() => { setAnalyticsConsent(false); setAnalyticsChoiceMade(true); }}>No thanks</button></span>}
       </footer>
     </main>
   );

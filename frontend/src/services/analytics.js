@@ -4,6 +4,10 @@ let loadPromise = null;
 
 export const isAnalyticsConfigured = () => Boolean(measurementId);
 export const hasAnalyticsConsent = () => localStorage.getItem(CONSENT_KEY) === "granted";
+export const getAnalyticsConsentChoice = () => {
+  const choice = localStorage.getItem(CONSENT_KEY);
+  return choice === "granted" ? true : choice === "denied" ? false : null;
+};
 
 function sendPageView() {
   if (typeof window.gtag !== "function") return;
@@ -40,7 +44,34 @@ export function setAnalyticsConsent(granted) {
   return granted ? startAnalytics() : Promise.resolve(false);
 }
 
+// The landing page has no authenticated account yet, so it saves a local
+// choice. This sync happens after sign-in or from Profile, where the API can
+// enforce the student's choice before accepting any product milestone.
+export function syncAnalyticsConsent(granted) {
+  return fetch("/analytics-consent", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ granted }),
+  })
+    .then((response) => response.ok)
+    .catch(() => false);
+}
+
 export function trackEvent(name, parameters = {}) {
   if (!isAnalyticsConfigured() || !hasAnalyticsConsent() || typeof window.gtag !== "function") return;
   window.gtag("event", name, parameters);
+}
+
+// The first-beta funnel uses four milestone events only. This is separate from
+// GA: it works even when GA is not configured, but never sends anything until
+// the student has explicitly allowed analytics on the public landing page.
+export function trackProductEvent(eventName) {
+  if (!hasAnalyticsConsent()) return Promise.resolve(false);
+  return fetch("/product-events", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ eventName }),
+  })
+    .then((response) => response.ok)
+    .catch(() => false);
 }

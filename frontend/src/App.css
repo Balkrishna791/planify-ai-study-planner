@@ -141,7 +141,14 @@
     border-bottom: 1px solid rgba(255,255,255,0.05);
   }
   .sidebar.collapsed { width: 100%; }
-  .sidebar-scrollable { display: none; }
+  .sidebar-scrollable { display: none; order: 2; }
+  .sidebar > button { order: 1; }
+  .sidebar:not(.collapsed) .sidebar-scrollable {
+    display: block;
+    max-height: min(70vh, 620px);
+    padding: 20px;
+    overflow-y: auto;
+  }
   .main-area { margin-left: 0; height: auto; padding: 20px; }
   .main-area.expanded { margin-left: 0; }
   .card { padding: 20px; }

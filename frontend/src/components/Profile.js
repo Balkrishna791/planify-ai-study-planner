@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { User, GraduationCap, Lock, Save, AlertCircle, CheckCircle, Mail, Download, Trash2 } from "lucide-react";
+import { User, GraduationCap, Lock, Save, AlertCircle, CheckCircle, Mail, Download, Trash2, BarChart2, BadgeCheck } from "lucide-react";
+import { hasAnalyticsConsent, setAnalyticsConsent, syncAnalyticsConsent, trackProductEvent } from "../services/analytics";
 import "./Profile.css";
 
 function Profile({ user, setUser, onAccountDeleted }) {
@@ -15,6 +16,9 @@ function Profile({ user, setUser, onAccountDeleted }) {
   const [deletePassword, setDeletePassword] = useState("");
   const [deleteConfirmation, setDeleteConfirmation] = useState("");
   const [deleting, setDeleting] = useState(false);
+  const [analyticsEnabled, setAnalyticsEnabled] = useState(() => hasAnalyticsConsent());
+  const [analyticsSaving, setAnalyticsSaving] = useState(false);
+  const [verificationSending, setVerificationSending] = useState(false);
 
   const handleSave = async () => {
     setLoading(true);
@@ -122,6 +126,39 @@ function Profile({ user, setUser, onAccountDeleted }) {
     }
   };
 
+  const updateAnalyticsPreference = async (granted) => {
+    setAnalyticsSaving(true);
+    setMessage(null);
+    setError(null);
+    const saved = await syncAnalyticsConsent(granted);
+    if (!saved) {
+      setError("Your analytics preference could not be saved. Please try again.");
+      setAnalyticsSaving(false);
+      return;
+    }
+    setAnalyticsConsent(granted);
+    setAnalyticsEnabled(granted);
+    if (granted) trackProductEvent("app_activated");
+    setMessage(granted ? "Usage analytics enabled. Thank you for helping improve Planify." : "Usage analytics disabled. Planify will no longer record new product milestones for this account.");
+    setAnalyticsSaving(false);
+  };
+
+  const resendVerification = async () => {
+    setVerificationSending(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const response = await fetch("/account/email-verification", { method: "POST" });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "Verification email could not be sent.");
+      setMessage(data.message || "Verification email sent. Check your inbox.");
+    } catch (requestError) {
+      setError(requestError.message || "Verification email could not be sent. Please try again later.");
+    } finally {
+      setVerificationSending(false);
+    }
+  };
+
   return (
     <div className="profile-container fade-in">
       <div className="profile-header">
@@ -213,12 +250,39 @@ function Profile({ user, setUser, onAccountDeleted }) {
           <Save size={18} /> {loading ? "Saving..." : "Save Changes"}
         </button>
 
+        <section className="account-data-section" aria-labelledby="email-verification-heading">
+          <h3 id="email-verification-heading"><BadgeCheck size={18} /> Email verification</h3>
+          {user?.emailVerified ? (
+            <p className="profile-verified-email"><CheckCircle size={16} /> Your email address is verified.</p>
+          ) : (
+            <>
+              <p>Verify your email to protect account recovery. We will send a secure, time-limited link to {user?.email || "your email address"}.</p>
+              <button className="profile-secondary-btn" onClick={resendVerification} disabled={verificationSending}>
+                <Mail size={18} /> {verificationSending ? "Sending…" : "Send verification email"}
+              </button>
+            </>
+          )}
+        </section>
+
         <section className="account-data-section" aria-labelledby="account-data-heading">
           <h3 id="account-data-heading">Your data</h3>
           <p>Download the profile and study data stored in Planify. Passwords, sign-in tokens, and API keys are never included.</p>
           <button className="profile-secondary-btn" onClick={handleExport} disabled={exporting}>
             <Download size={18} /> {exporting ? "Preparing download…" : "Download my data"}
           </button>
+        </section>
+
+        <section className="account-data-section" aria-labelledby="analytics-heading">
+          <h3 id="analytics-heading"><BarChart2 size={18} /> Usage analytics</h3>
+          <p>When allowed, Planify records only four milestones: first dashboard access, first return, first plan, and first completed task. It never sends study content, task names, files, or feedback text.</p>
+          <div className="analytics-preference-actions">
+            <button className="profile-secondary-btn" onClick={() => updateAnalyticsPreference(true)} disabled={analyticsSaving || analyticsEnabled}>
+              {analyticsEnabled ? "Analytics allowed" : "Allow analytics"}
+            </button>
+            <button className="profile-cancel-btn" onClick={() => updateAnalyticsPreference(false)} disabled={analyticsSaving || !analyticsEnabled}>
+              {analyticsSaving ? "Saving…" : "No thanks"}
+            </button>
+          </div>
         </section>
 
         <section className="account-delete-section" aria-labelledby="delete-account-heading">

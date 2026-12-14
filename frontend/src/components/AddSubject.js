@@ -130,11 +130,11 @@ function AddSubject({ onAdd, subjects = [] }) {/*New subject ko App.js me bhejna
   };
 
   return (
-    <div className="addsub-container" id="curriculum-setup">
+    <form className="addsub-container" id="curriculum-setup" onSubmit={(event) => { event.preventDefault(); handleSubmit(); }}>
       <h3 className="addsub-label">New Curriculum</h3>
       
       {error && (
-        <div className="addsub-error slide-up">
+        <div className="addsub-error slide-up" role="alert">
           <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: "2px" }} />
           <span>{error}</span>
         </div>
@@ -142,6 +142,7 @@ function AddSubject({ onAdd, subjects = [] }) {/*New subject ko App.js me bhejna
       
       <input 
         className="addsub-input" 
+        aria-label="Subject name"
         placeholder="Subject (e.g. Physics)" 
         value={name} 
         onChange={e => setName(e.target.value)} 
@@ -150,6 +151,7 @@ function AddSubject({ onAdd, subjects = [] }) {/*New subject ko App.js me bhejna
       <input 
         className="addsub-input" 
         type="date" 
+        aria-label="Exam date"
         value={examDate} 
         min={minDate} 
         max={maxDate} 
@@ -158,6 +160,7 @@ function AddSubject({ onAdd, subjects = [] }) {/*New subject ko App.js me bhejna
       />
       <select 
         className="addsub-input" 
+        aria-label="Subject difficulty"
         value={difficulty} 
         onChange={e => setDifficulty(e.target.value)}
         disabled={validating}
@@ -173,35 +176,37 @@ function AddSubject({ onAdd, subjects = [] }) {/*New subject ko App.js me bhejna
           <div key={topic.id} className="addsub-topic-row slide-up">
             <input 
               className="addsub-topic-input" 
+              aria-label={`Topic ${idx + 1}`}
               placeholder={`Topic ${idx + 1}`} 
               value={topic.name} 
               onChange={e => updateTopic(topic.id, e.target.value)} 
               disabled={validating}
             />
             {topics.length > 1 && (
-              <button onClick={() => removeTopic(topic.id)} className="addsub-remove-btn" aria-label="Remove Topic" disabled={validating}>
+              <button type="button" onClick={() => removeTopic(topic.id)} className="addsub-remove-btn" aria-label="Remove Topic" disabled={validating}>
                 <X size={14} />
               </button>
             )}
           </div>
         ))}
-        <button onClick={addTopicField} className="addsub-add-topic-btn hover-scale" disabled={validating}>
+        <button type="button" onClick={addTopicField} className="addsub-add-topic-btn hover-scale" disabled={validating}>
           <Plus size={12}/> Add Topic
         </button>
       </div>
 
       <button 
+        type="submit"
         className={`addsub-submit-btn hover-scale ${success ? 'success' : ''} ${validating ? 'validating' : ''}`} 
-        onClick={handleSubmit}
         disabled={validating}
       >
         {validating ? (
           <>
             <Loader size={16} className="spin-animation" /> Verifying Topics...
           </>
-        ) : success ? "Plan Created! ✓" : "Create Subject Plan"}
+        ) : success ? "Subject added! ✓" : "Add subject"}
       </button>
-    </div>
+      {success && <p className="addsub-success" role="status">Subject added. Add another subject or continue with sleep hours.</p>}
+    </form>
   );
 }
 

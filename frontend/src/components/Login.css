@@ -122,6 +122,18 @@
   border: 1px solid rgba(239, 68, 68, 0.2);
 }
 
+.login-notice {
+  background: rgba(16, 185, 129, 0.1);
+  color: var(--color-success);
+  padding: 12px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 20px;
+  border: 1px solid rgba(16, 185, 129, 0.25);
+  line-height: 1.45;
+}
+
 .form-wrapper {
   display: flex;
   flex-direction: column;
@@ -220,6 +232,18 @@
   font-weight: 700;
   cursor: pointer;
   transition: color 0.2s;
+}
+
+button.login-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+}
+
+.login-forgot-link {
+  display: block;
+  margin-top: 10px;
 }
 
 .login-link:hover {

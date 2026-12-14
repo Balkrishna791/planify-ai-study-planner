@@ -4,7 +4,7 @@ useCallback-Function ko unnecessary recreate hone se bachata.
 useMemo -Heavy calculation optimize karta.
 */
 import { useReactToPrint } from "react-to-print";
-import { BookOpen, LogOut, Moon, Sun, Clock, Trash2, Menu, Download, BarChart2, Brain, Star, User, Play, Zap } from "lucide-react";
+import { BookOpen, LogOut, Moon, Sun, Clock, Trash2, Menu, Download, BarChart2, Brain, Star, User, Play, Zap, MessageSquare } from "lucide-react";
 
 import Login from "./components/Login";
 import LandingPage from "./components/LandingPage";
@@ -22,7 +22,8 @@ import Profile from "./components/Profile";
 import Analytics from "./components/Analytics";
 import SyllabusIntelligence from "./components/SyllabusIntelligence";
 import FirstPlanGuide from "./components/FirstPlanGuide";
-import { startAnalytics, trackEvent } from "./services/analytics";
+import FeedbackDialog from "./components/FeedbackDialog";
+import { getAnalyticsConsentChoice, startAnalytics, syncAnalyticsConsent, trackEvent, trackProductEvent } from "./services/analytics";
 import "./App.css";
 import "./animations.css";
 
@@ -35,6 +36,7 @@ function isValidSleepHours(value) {
 function publicScreenFromPath(pathname = window.location.pathname) {
   if (pathname === "/privacy") return "privacy";
   if (pathname === "/terms") return "terms";
+  if (pathname === "/reset-password") return "reset-password";
   return "landing";
 }
 
@@ -105,6 +107,7 @@ function App() {
   const [showDailyQuiz, setShowDailyQuiz] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
   const [showAnalytics, setShowAnalytics] = useState(false);
+  const [showFeedback, setShowFeedback] = useState(false);
   const onboardingStorageKey = user ? `planify:onboarding-dismissed:${user.email.toLowerCase()}` : null;
   const [onboardingDismissed, setOnboardingDismissed] = useState(() => user ? localStorage.getItem(`planify:onboarding-dismissed:${user.email.toLowerCase()}`) === "true" : false);
   const [xp, setXp] = useState(0);
@@ -136,7 +139,7 @@ function App() {
   }, []);
 
   const navigatePublic = useCallback((screen) => {
-    const path = screen === "privacy" ? "/privacy" : screen === "terms" ? "/terms" : "/";
+    const path = screen === "privacy" ? "/privacy" : screen === "terms" ? "/terms" : screen === "reset-password" ? "/reset-password" : "/";
     if (window.location.pathname !== path) window.history.pushState({}, "", path);
     setPublicScreen(screen);
   }, []);
@@ -346,6 +349,7 @@ function App() {
           alert(`Plan generated. Syllabus Intelligence note:\n${data.syllabusWarnings.map(item => `• ${item.message}`).join("\n")}`);
         }
         trackEvent("planify_study_plan_generated", { subject_count: Math.min(subjects.length, 20) });
+        trackProductEvent("first_plan_generated");
         fetchHistory(); // Refresh history list immediately
       } catch (e) {
         console.error("Generate plan error:", e);
@@ -413,6 +417,7 @@ function App() {
         setXp(data.xp);
         setLevel(data.level);
       }
+      if (isCompleting) trackProductEvent("first_task_completed");
       return true;
     } catch (e) {
       console.error("Toggle task error:", e);
@@ -440,9 +445,11 @@ function App() {
         if (!response.ok) throw new Error(data?.error || "Unable to reschedule the task.");
         setSkippedTasks(data.skippedTasks || []);
         if (data.schedule?.week) setActiveSchedule(data.schedule);
+        return data;
       } catch (e) {
         console.error("Skip task error:", e);
         alert(e.message || "Unable to reschedule the task. Please try again.");
+        return null;
       }
     }
   };
@@ -563,6 +570,22 @@ function App() {
     } catch (_e) {}
   };
 
+  const handleLogin = (data) => {
+    localStorage.setItem("user", JSON.stringify(data));
+    setUser(data);
+    setIsLoggedIn(true);
+    setIsSessionChecking(false);
+    const consentChoice = getAnalyticsConsentChoice();
+    if (consentChoice === null) return;
+    syncAnalyticsConsent(consentChoice).then((saved) => {
+      if (!saved || !consentChoice) return;
+      const activationKey = `planify:analytics-activated:${data.email.toLowerCase()}`;
+      const hasOpenedDashboardBefore = localStorage.getItem(activationKey) === "true";
+      localStorage.setItem(activationKey, "true");
+      trackProductEvent(hasOpenedDashboardBefore ? "app_returned" : "app_activated");
+    });
+  };
+
   const handleAccountDeleted = () => {
     setShowProfile(false);
     handleLogout();
@@ -597,7 +620,9 @@ function App() {
     return <Login
       initialMode={publicScreen}
       onBack={() => navigatePublic("landing")}
-      onLogin={data => { setUser(data); setIsLoggedIn(true); setIsSessionChecking(false); }}
+      onLogin={handleLogin}
+      resetToken={publicScreen === "reset-password" ? new URLSearchParams(window.location.search).get("token") || "" : ""}
+      onResetComplete={() => navigatePublic("login")}
     />;
   }
 
@@ -721,6 +746,8 @@ function App() {
         {/* Mobile Sidebar Toggle Button */}
         <button 
           onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+          aria-label={sidebarCollapsed ? "Open curriculum setup" : "Hide curriculum setup"}
+          aria-expanded={!sidebarCollapsed}
           style={{
             background: "rgba(255,255,255,0.05)", border: "none", color: "white", padding: "15px",
             cursor: "pointer", borderTop: "1px solid rgba(255,255,255,0.05)",
@@ -791,6 +818,15 @@ function App() {
                 </div>
               </div>
             </div>
+            <button
+              onClick={() => setShowFeedback(true)}
+              className="icon-btn hover-scale"
+              title="Report a problem or send feedback"
+              aria-label="Report a problem or send feedback"
+            >
+              <MessageSquare size={20} />
+            </button>
+
             <button
               onClick={() => {
                 setShowSpacedRepetition(!showSpacedRepetition);
@@ -1081,6 +1117,7 @@ function App() {
           />
         )}
       </main>
+      {showFeedback && <FeedbackDialog onClose={() => setShowFeedback(false)} />}
     </div>
   );
 }

@@ -1,0 +1,50 @@
+.feedback-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(2, 6, 23, 0.65);
+  backdrop-filter: blur(3px);
+}
+
+.feedback-dialog {
+  position: relative;
+  width: min(100%, 540px);
+  padding: 32px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-2xl);
+  background: var(--color-card-bg);
+  box-shadow: var(--shadow-xl);
+  color: var(--color-text);
+}
+
+.feedback-heading { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 26px; color: var(--color-accent); }
+.feedback-heading h2, .feedback-success h2 { margin: 0 0 5px; color: var(--color-text); font-size: 24px; }
+.feedback-heading p, .feedback-success p { margin: 0; color: var(--color-subtext); font-size: 14px; line-height: 1.5; }
+.feedback-dialog label { display: block; margin: 16px 0 7px; color: var(--color-text); font-size: 14px; font-weight: 700; }
+.feedback-dialog select, .feedback-dialog textarea { width: 100%; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-bg); color: var(--color-text); font: inherit; }
+.feedback-dialog select { padding: 12px; }
+.feedback-dialog textarea { resize: vertical; min-height: 130px; padding: 12px; line-height: 1.5; }
+.feedback-dialog select:focus, .feedback-dialog textarea:focus { outline: none; border-color: var(--color-accent); box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.2); }
+.feedback-close { position: absolute; top: 15px; right: 15px; display: grid; place-items: center; width: 36px; height: 36px; border: 0; border-radius: 50%; background: transparent; color: var(--color-subtext); cursor: pointer; }
+.feedback-close:hover { background: var(--color-focus-bg); color: var(--color-text); }
+.feedback-privacy-note { display: flex; gap: 7px; align-items: flex-start; margin: 12px 0 0; color: var(--color-subtext); font-size: 12px; line-height: 1.45; }
+.feedback-privacy-note svg { flex: 0 0 auto; margin-top: 1px; }
+.feedback-error { margin: 14px 0 0; color: var(--color-danger); font-size: 13px; font-weight: 600; }
+.feedback-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 25px; }
+.feedback-primary, .feedback-secondary { border: 0; border-radius: var(--radius-md); padding: 11px 16px; font: inherit; font-weight: 800; cursor: pointer; }
+.feedback-primary { background: var(--color-accent); color: #062134; }
+.feedback-primary:hover:not(:disabled) { background: var(--color-accent-hover); }
+.feedback-primary:disabled { cursor: wait; opacity: 0.65; }
+.feedback-secondary { border: 1px solid var(--color-border); background: transparent; color: var(--color-text); }
+.feedback-secondary:hover { background: var(--color-focus-bg); }
+.feedback-success { display: grid; justify-items: center; gap: 12px; padding: 16px 4px 4px; text-align: center; color: var(--color-success); }
+.feedback-success .feedback-primary { margin-top: 8px; }
+
+@media (max-width: 520px) {
+  .feedback-dialog { padding: 25px 20px; }
+  .feedback-actions { flex-direction: column-reverse; }
+  .feedback-actions button { width: 100%; }
+}
