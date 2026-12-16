@@ -2020,12 +2020,12 @@ def delete_pyq_document(pyq_id):
 @auth_required
 @rate_limit(10, 60 * 60)
 def analyze_pyq():
-    if not GEMINI_API_KEY:
-        return jsonify({'error': 'AI analysis is not configured. Existing Planify planning still works normally.'}), 503
     uploads = request.files.getlist('files') or ([request.files.get('file')] if request.files.get('file') else [])
     uploads = [item for item in uploads if item and item.filename]
     if not 1 <= len(uploads) <= syllabus_intelligence.MAX_PYQ_FILES:
         return jsonify({'error': f'Upload between 1 and {syllabus_intelligence.MAX_PYQ_FILES} PYQ files at a time'}), 400
+    if not GEMINI_API_KEY:
+        return jsonify({'error': 'AI analysis is not configured. Existing Planify planning still works normally.'}), 503
     paper_label = ' '.join((request.form.get('label') or '').split())[:120]
     conn = get_db()
     try:
